@@ -1,4 +1,9 @@
 allowBuilds:
   '@google/genai': true
   msgpackr-extract: true
+  onnxruntime-node: false
   protobufjs: true
+  sharp: false
+  tesseract.js: false
+overrides:
+  '@qdrant/js-client-rest': 1.21.0
