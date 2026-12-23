@@ -1,27 +1,47 @@
-# ReadMe · RAG PDF AI Agent
+# ReadMe · Chat with your PDFs
 
-ReadMe lets you upload a text-based PDF or an English scan, ask questions, and see supporting page numbers. Answers render Markdown headings, emphasis, lists, tables and code. Use the sun or moon button to switch themes.
+Upload a PDF, ask a question, and use the page numbers beneath the answer to check the original. ReadMe supports text PDFs and English scans. Choose **Summarize**, **Key points**, or **Study questions**, or ask something specific like “How does the example on pages 34–36 illustrate overfitting?”
 
-The app uses retrieval-augmented generation (RAG). A background worker indexes the PDF once. For each question, the API selects passages from the chosen PDF and sends them with the question to Groq. The default model is now `openai/gpt-oss-20b`. Set `GROQ_MODEL` in `server/.env` to select another available chat model.
+## High-level architecture
 
-> **Check the sources.** The model is instructed to use the PDF alone and cite pages. OCR can misread formulas, tables and handwriting. Check the listed pages to verify important details.
+ReadMe uses **OpenAI’s gpt-oss-20b hosted by Groq** to generate answers. The [Express API](./server/index.js) calls Groq through LangChain’s `ChatGroq` client. The default model ID is `openai/gpt-oss-20b`, and only a Groq API key is needed for generation.
 
-## Architecture
+![ReadMe high-level architecture showing authenticated PDF uploads, local OCR and embeddings, Qdrant retrieval, OpenAI gpt-oss-20b hosted by Groq, and file deletion](./architecture.png)
 
-![Original architecture showing PDF indexing through BullMQ and Valkey, followed by Qdrant retrieval and answer generation through Groq](./architecture.png)
+[View full-size diagram](./architecture.png) · [Open editable SVG](./architecture.svg) · [Run locally](#run-locally) · [API](#api) · [Troubleshooting](#troubleshooting)
 
-The diagram shows the original hosted embedding setup. In the local version, [Transformers.js](https://huggingface.co/Xenova/bge-small-en-v1.5) runs the quantized BGE model on the CPU in both the worker and the API. The queue, retrieval flow, and Groq generation step stay the same.
+## Using ReadMe
 
-| Stage | What happens |
+1. Sign in with Clerk and select **Upload PDF**. **My uploads** shows your filenames and indexing progress. A page count appears when a file is ready.
+2. Select a file to chat with it. Each question searches only that PDF. Switching files clears the visible conversation.
+3. Read the Markdown answer in dark or light mode. The source line shows unique page numbers in order, such as **Pages 1, 2, 7**. It doesn't display the underlying excerpts.
+4. To delete a finished or failed upload, select the trash icon beside its name and confirm **Remove PDF**. This permanently removes the local file, its Qdrant passages and its BullMQ job.
+
+> **Checking an answer**
+>
+> ReadMe lists the model's cited pages when they match the retrieved text. If no citations match, it lists the pages supplied to the model. Check the original for formulas, tables and handwriting that OCR may have misread.
+
+## How retrieval works
+
+The [PDF worker](./server/worker.js) reads the file from disk. [pdf-parse and Tesseract.js](./server/extract.js) extract text, using local English OCR for pages with sparse or repeated short text layers. [LangChain](./server/index-pdf.js) splits each page into chunks of up to 1,000 characters with up to 180 characters of overlap.
+
+[Transformers.js](./server/embeddings.js) runs the quantized [BGE small English model](https://huggingface.co/Xenova/bge-small-en-v1.5) on the CPU. Qdrant stores the text, page metadata and 384-dimensional vectors in `pdf-bge-small-en-v1-5-ocr-v2`.
+
+The [retriever](./server/retrieval.js) applies any requested page range first, then chooses how much text to send to Groq.
+
+| Question | How ReadMe selects context |
 | --- | --- |
-| Upload | The Next.js client sends a PDF to Express. Multer saves it under `server/uploads/`, then BullMQ queues the file path in Valkey. |
-| Index | The worker extracts text with pdf-parse and runs local Tesseract OCR on sparse pages and repeated short text layers. LangChain splits text into 1,000-character chunks with up to 180 characters of overlap. It stores the text and 384-dimensional vectors in Qdrant. |
-| Retrieve | Short files fit in full. Detailed questions use keyword and vector matches plus adjacent chunks. Overviews sample headings and text across up to 100 pages. Try `Explain pages 34-36` to restrict the search. |
-| Answer | Groq generates the answer. Express returns it alongside the retrieved documents for the chat UI. |
+| “Explain pages 4–6.” | Restricts retrieval to those pages. If the selection fits the 12,500-character budget, it includes every chunk in order. |
+| “Summarize the whole document.” | For longer files, samples headings and text from up to 100 pages across the document. |
+| “Where does the report mention project ZEBRA-991?” | For longer files, combines exact term matches with vector similarity and adds neighboring passages for context. |
+
+### Data flow
+
+OCR and embeddings run locally. Clerk handles authentication. Groq receives each question and the selected text, which can include the full contents of a short PDF.
 
 ## Run locally
 
-Use Node.js 24, pnpm 11, and Docker with Compose. You'll also need a [Clerk application](https://dashboard.clerk.com/) for sign-in and a [Groq API key](https://console.groq.com/keys) for answers.
+Use Node.js 24, pnpm 11 and Docker with Compose. You also need a [Clerk application](https://dashboard.clerk.com/) and a [Groq API key](https://console.groq.com/keys).
 
 ### 1. Install dependencies
 
@@ -32,85 +52,82 @@ pnpm --dir client install
 pnpm --dir server install
 ```
 
-### 2. Configure the environment
+### 2. Configure credentials
 
-Create `client/.env.local` with the keys from your Clerk application.
+Create `client/.env.local` using keys from the same Clerk application.
 
 ```dotenv
 NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY=your_clerk_publishable_key
 CLERK_SECRET_KEY=your_clerk_secret_key
 ```
 
-For local development, Express reads the Clerk keys from `client/.env.local`. For separate deployments provide `CLERK_SECRET_KEY`, `CLERK_PUBLISHABLE_KEY`, and the frontend origin as `CLIENT_ORIGIN` on the server. The default origin is `http://localhost:3000`.
-
-Create `server/.env` with your Groq key and Qdrant address.
+Create `server/.env`. Only the Groq key is required for the default local setup.
 
 ```dotenv
 GROQ_API_KEY=your_groq_api_key
+
+# Optional overrides, shown with their defaults
+GROQ_MODEL=openai/gpt-oss-20b
 QDRANT_URL=http://localhost:6333
+CLIENT_ORIGIN=http://localhost:3000
 ```
 
-Keep both environment files out of Git. Check which embedding setup your checkout uses before starting.
+Express reads Clerk keys from `client/.env.local` during local development. If the server runs separately, set `CLERK_SECRET_KEY` and `CLERK_PUBLISHABLE_KEY` in its environment. Keep secrets out of Git.
 
-| If your checkout contains… | Setup |
-| --- | --- |
-| `server/embeddings.js` | Transformers.js downloads and caches `Xenova/bge-small-en-v1.5` on first use. No Hugging Face API key is needed. |
-| `HuggingFaceInferenceEmbeddings` in `server/worker.js` | The original version calls hosted inference. Add `HF_API_KEY` to `server/.env` with an inference-enabled token and available credits. |
-
-The OCR-enabled worker writes to `pdf-bge-small-en-v1-5-ocr-v2`. Re-upload files from older indexes if they have not been migrated. The original diagram shows the hosted setup before OCR and document selection.
+The first embedding request downloads and caches the model. No Hugging Face API key is required.
 
 ### 3. Start the services
 
-From the repository root, start Valkey on port 6379 and Qdrant on port 6333.
+Run these commands from the repository root to start Valkey on port 6379 and Qdrant on port 6333.
 
 ```sh
 docker compose up -d
 docker compose ps
 ```
 
-Run each command below in a separate terminal from the repository root. The worker and API must share the same uploads directory.
+Start each process in a separate terminal from the repository root.
 
-| Process | Command |
-| --- | --- |
-| Express API | `pnpm --dir server dev` |
-| PDF worker | `pnpm --dir server dev:worker` |
-| Next.js client | `pnpm --dir client dev` |
+| Process | Command | Purpose |
+| --- | --- | --- |
+| Express | `pnpm --dir server dev` | Serves the [API](http://localhost:8000/) on port 8000 |
+| BullMQ worker | `pnpm --dir server dev:worker` | Reads PDFs, runs OCR and indexes passages |
+| Next.js | `pnpm --dir client dev` | Serves the workspace at [localhost:3000](http://localhost:3000) |
 
-### 4. Try a question
+The API and worker need access to the same `server/uploads/` directory. For a quick check, sign in, upload a PDF containing a distinctive phrase, wait for indexing, and ask which page contains it.
 
-1. Open [localhost:3000](http://localhost:3000) and sign in.
-2. Upload a PDF or choose an indexed file under **My uploads**. For a quick test, use a document containing a distinctive date or name.
-3. Wait until the progress indicator changes to a page count. The upload response only confirms that the job was queued.
-4. Ask about that date or name. Compare the answer with the listed pages.
+## API
 
-### Remove a PDF
-
-Select the trash icon beside a finished or failed upload and confirm **Remove PDF**. This permanently removes its local file, Qdrant passages and BullMQ job. Older uploads without an owner are hidden. Re-upload those documents while signed in to create personal copies.
-
-## API reference
-
-The client calls `http://localhost:8000` with a Clerk session token in the Authorization bearer header. Only the health endpoint is public.
+The [Express API](./server/index.js) listens at `http://localhost:8000`. All routes except the health check require `Authorization: Bearer <Clerk session token>`. Use the `jobId` from the upload response as the document ID.
 
 | Method | Route | Result |
 | --- | --- | --- |
-| GET | [`/`](http://localhost:8000/) | Returns `{"status":"All good"}` when Express is running. |
-| POST | `/upload/pdf` | Accepts a multipart form field named `pdf` and returns a `jobId` after queueing. |
-| GET | `/upload/pdf/:id` | Returns the indexing state and an error message if the job failed. |
-| GET | `/documents` | Lists the current user’s PDFs and indexing states. |
-| DELETE | `/documents/:id` | Deletes a finished or failed upload belonging to the signed-in user. |
-| GET | `/chat?documentId=<jobId>&q=<question>` | Returns `message` with the answer and `pages` with unique, sorted page numbers. |
+| GET | `/` | Returns `{"status":"All good"}` when Express is running. |
+| POST | `/upload/pdf` | Accepts a multipart field named `pdf`. Returns HTTP 202 and `jobId` when queued. |
+| GET | `/upload/pdf/:id` | Returns `state` and `progress`. |
+| GET | `/documents` | Lists the signed-in user's uploads, newest first. |
+| GET | `/chat?documentId=<jobId>&q=<question>` | Returns a Markdown `message` and a sorted array of `pages`. |
+| DELETE | `/documents/:id` | Removes a completed or failed upload. Returns HTTP 204. |
+
+[Document routes](./server/documents.js) check the Clerk user ID against the owner recorded in Valkey. Older uploads without an owner stay hidden. Upload them again while signed in to create personal copies.
+
+## Tests
+
+Run the server tests from the repository root.
+
+```sh
+node --test server/documents.test.js server/embeddings.test.js server/retrieval.test.js
+```
+
+These tests cover upload ownership and deletion, local embedding quality, scan detection, page ranges and retrieval. They use temporary files and test doubles for the queue and vector store.
 
 ## Troubleshooting
 
 | Symptom | What to check |
 | --- | --- |
-| Upload succeeds but no sources appear | Confirm the worker is running, then check its logs and the [Qdrant dashboard](http://localhost:6333/dashboard). |
-| Worker reports no valid text | Verify the scan is legible and in English. OCR runs locally and can take several minutes on long files. |
-| Local model fails to load | The initial download needs internet access. From the repository root, run `node --test server/embeddings.test.js` to test local embedding and ranking independently of Groq and Qdrant. |
-| Chat fails after indexing | Check the API terminal, the Groq key, and connectivity to Qdrant. The Express health route only checks that the API is running. |
+| Upload stays queued | Confirm the worker is running and Valkey is reachable on port 6379. Large scans can take several minutes. |
+| A file is missing | Check the signed-in account and the worker logs. Valkey holds the upload and ownership records. |
+| Sign-in works but the API returns 401 | Check that both processes use the same Clerk application and that `CLIENT_ORIGIN` matches the browser origin. |
+| A question returns no indexed text | Check the selected PDF, page range and [Qdrant dashboard](http://localhost:6333/dashboard). |
+| Groq returns 429 | Wait a minute before retrying. Narrow the question to a few pages if necessary. |
 
-## Data and access
-
-This project is intended for local development. Clerk gates the UI, but the Express routes do not verify Clerk sessions. The PDF picker and API expose a shared library to anyone with access. Filtering by document separates retrieval results but provides no user-level access control. Use non-sensitive sample documents and keep the services private.
-
-Git ignores `server/uploads/`. Files stay on disk until removed. With local embeddings, vector generation runs on your machine. Groq receives each question and selected text, which can include the entire contents of short documents.
+Git ignores `server/uploads/`. Keep Valkey and Qdrant private and preserve their data alongside the PDFs if you need the library to survive container replacement. The supplied [Compose file](./docker-compose.yml) does not define persistent volumes.
